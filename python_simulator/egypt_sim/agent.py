@@ -907,6 +907,65 @@ def usage_cost(usage: dict, model: str) -> float:
 
 # ---------------------------------------------------------------- free local alternative: Ollama
 OLLAMA_URL = "http://localhost:11434"
+OLLAMA_HEADERS: dict[str, str] = {}     # extra HTTP headers for a remote Ollama (tunnel), see configure_ollama
+
+
+def configure_ollama(secrets=None) -> str:
+    """Ollama address and extra headers from Streamlit secrets or the environment.
+
+    OLLAMA_URL      e.g. "https://abc.trycloudflare.com" (a tunnel to the Ollama of your PC). Default localhost.
+                    "https://user:password@host" sends HTTP basic auth (ngrok --basic-auth).
+    OLLAMA_HEADERS  optional table of headers, e.g. Cloudflare Access service-token headers
+                    (secrets: [OLLAMA_HEADERS] ...; environment: a JSON object).
+    """
+    import os
+    url, headers = "", {}
+    if secrets is not None:
+        try:
+            url = str(secrets.get("OLLAMA_URL", "") or "")
+            headers = dict(secrets.get("OLLAMA_HEADERS", {}) or {})
+        except Exception:  # noqa: BLE001  (no secrets.toml on a local PC)
+            url, headers = "", {}
+    url = url.strip() or os.environ.get("OLLAMA_URL", "").strip() or OLLAMA_URL
+    if not headers and os.environ.get("OLLAMA_HEADERS"):
+        try:
+            headers = dict(json.loads(os.environ["OLLAMA_HEADERS"]))
+        except ValueError:
+            headers = {}
+    OLLAMA_HEADERS.clear()
+    OLLAMA_HEADERS.update({str(k): str(v) for k, v in headers.items()})
+    return url
+
+
+def _ollama_request(url: str, path: str, data: bytes | None = None):
+    """urllib Request for Ollama: strips user:password from the URL into a basic-auth header and adds the
+    configured headers (and the header that skips ngrok's browser warning page)."""
+    import base64
+    import urllib.request
+    from urllib.parse import urlsplit, urlunsplit
+    u = urlsplit(url.strip())
+    headers = {"Content-Type": "application/json", "ngrok-skip-browser-warning": "1", **OLLAMA_HEADERS}
+    if u.username:
+        cred = f"{u.username}:{u.password or ''}".encode()
+        headers["Authorization"] = "Basic " + base64.b64encode(cred).decode()
+        host = u.hostname + (f":{u.port}" if u.port else "")
+        u = u._replace(netloc=host)
+    clean = urlunsplit(u).rstrip("/")
+    return urllib.request.Request(clean + path, data=data, headers=headers)
+
+
+def public_url(url: str) -> str:
+    """The address without user:password, for showing on screen."""
+    from urllib.parse import urlsplit, urlunsplit
+    u = urlsplit(url.strip())
+    if u.username:
+        u = u._replace(netloc=u.hostname + (f":{u.port}" if u.port else ""))
+    return urlunsplit(u)
+
+
+def is_local_url(url: str) -> bool:
+    from urllib.parse import urlsplit
+    return (urlsplit(url).hostname or "localhost") in ("localhost", "127.0.0.1", "::1")
 OLLAMA_MODELS = ["qwen3.5:9b", "qwen3.5:35b-a3b", "llama3.1:8b"]
 
 
@@ -923,8 +982,7 @@ def _ollama_chat(url: str, payload: dict, timeout: float = 1800) -> dict:
     body = {"keep_alive": "30m", "think": False, **payload}
 
     def post(b):
-        req = urllib.request.Request(url.rstrip("/") + "/api/chat", data=json.dumps(b).encode(),
-                                     headers={"Content-Type": "application/json"})
+        req = _ollama_request(url, "/api/chat", json.dumps(b).encode())
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode())
     try:
@@ -949,7 +1007,17 @@ def ollama_error_text(e: Exception, url: str, model: str) -> str:
     """Plain explanation of an Ollama failure."""
     import socket
     import urllib.error
+    remote = not is_local_url(url)
+    url = public_url(url)
     if isinstance(e, urllib.error.HTTPError):
+        if remote and e.code in (401, 403):
+            return (f"The tunnel at {url} refused access (error {e.code}): check the user/password in OLLAMA_URL "
+                    "or the OLLAMA_HEADERS in the app's Secrets.")
+        if remote and (e.code in (502, 503, 504, 520, 521, 522, 523, 530) or
+                       (e.code == 404 and "ngrok" in (e.headers.get("ngrok-error-code", "") + str(e.headers)).lower())):
+            return (f"The tunnel at {url} answers but your PC does not (error {e.code}). Check that the PC is on, "
+                    "the Ollama app is running, the tunnel window (cloudflared / ngrok) is still open, and that the "
+                    "address in Secrets is the current one (a quick tunnel gets a new address each time it starts).")
         if e.code == 404:
             return f"The model {model} is not downloaded. In a terminal run: ollama pull {model}"
         return f"Ollama answered with error {e.code}."
@@ -957,9 +1025,89 @@ def ollama_error_text(e: Exception, url: str, model: str) -> str:
     if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(e):
         return ("Ollama is running but the model took too long to answer. Close heavy programs, try a smaller "
                 "model, or check in a terminal: ollama run " + model + " \"hola\"")
+    cloud_hint = ("If this app runs online (e.g. Streamlit Community Cloud) there is no Ollama there: choose the "
+                  "engine 'Claude API' and add ANTHROPIC_API_KEY in the app's Settings → Secrets, or turn the AI "
+                  "switch off (the keyword scan works without AI).")
+    if remote:
+        return (f"Could not reach the Ollama tunnel at {url}: {reason}. Check that the PC is on, Ollama and the "
+                "tunnel (cloudflared / ngrok) are running, and that OLLAMA_URL in Secrets is the current address.")
+    if getattr(reason, "errno", None) == 99 or "cannot assign requested address" in str(e).lower():
+        return f"Could not reach Ollama at {url}. {cloud_hint}"
     if isinstance(reason, ConnectionRefusedError) or "refused" in str(e).lower():
-        return f"Ollama is not running at {url}. Start the Ollama app (or run 'ollama serve' in a terminal)."
-    return f"Could not reach Ollama at {url}: {e}"
+        return (f"Ollama is not running at {url}. On your PC: start the Ollama app (or run 'ollama serve' in a "
+                f"terminal). {cloud_hint}")
+    return f"Could not reach Ollama at {url}: {e}. {cloud_hint}"
+
+
+def ollama_available(url: str = OLLAMA_URL, timeout: float | None = None) -> bool:
+    """True if Ollama answers at url (GET /api/version; quick, no model call). Works through a tunnel too."""
+    import urllib.request
+    if timeout is None:
+        timeout = 0.7 if is_local_url(url) else 5
+    try:
+        with urllib.request.urlopen(_ollama_request(url, "/api/version"), timeout=timeout) as r:
+            return "version" in r.read().decode(errors="replace")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def claude_key(secrets=None) -> str:
+    """Anthropic API key from Streamlit secrets (Streamlit Community Cloud: Settings → Secrets) or the
+    environment. When found in secrets it is also put in the environment, so anthropic.Anthropic() sees it."""
+    import os
+    key = ""
+    if secrets is not None:
+        try:
+            key = str(secrets.get("ANTHROPIC_API_KEY", "") or "")
+        except Exception:  # noqa: BLE001  (no secrets.toml on a local PC)
+            key = ""
+    key = key.strip() or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if key:
+        os.environ["ANTHROPIC_API_KEY"] = key
+    return key
+
+
+def claude_credentials_available(pasted_key: str = "") -> bool:
+    """A key (pasted, secrets/env) or an `ant auth login` profile on this computer."""
+    import os
+    from pathlib import Path
+    if pasted_key or os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+        return True
+    return (Path.home() / ".config" / "anthropic").exists()
+
+
+NO_CLAUDE_KEY_TEXT = (
+    "No Claude API key found. Online (Streamlit Community Cloud): open the app's ⋮ menu or share.streamlit.io → "
+    "your app → Settings → Secrets, paste the line  ANTHROPIC_API_KEY = \"sk-ant-...\"  and save. On your PC: set "
+    "the environment variable ANTHROPIC_API_KEY or run `ant auth login`. You can also paste a key in the box above "
+    "(kept only for this session). Without a key, turn the AI switch off: the keyword scan still works.")
+
+
+def claude_error_text(e: Exception) -> str:
+    """Plain explanation of a Claude API failure."""
+    try:
+        import anthropic
+    except ImportError:
+        return "The 'anthropic' package is missing: add it to requirements.txt (it is already listed) and redeploy."
+    if isinstance(e, anthropic.AuthenticationError):
+        return ("Claude rejected the API key (wrong, revoked, or copied with spaces or without the quotes). Create a "
+                "new key in console.anthropic.com → API keys and replace it in the app's Settings → Secrets "
+                "(online) or in ANTHROPIC_API_KEY (PC). The line must be:  ANTHROPIC_API_KEY = \"sk-ant-...\"")
+    if isinstance(e, anthropic.PermissionDeniedError):
+        return "This API key has no permission for that model or workspace. Check the key in console.anthropic.com."
+    if isinstance(e, anthropic.RateLimitError):
+        return "Rate limit reached after retries. Wait a minute and try again."
+    if isinstance(e, anthropic.APIStatusError):
+        msg = str(getattr(e, "message", e))
+        if "credit" in msg.lower() or "billing" in msg.lower():
+            return ("Your Anthropic account has no credit. Add credit in console.anthropic.com → Settings → "
+                    "Billing, then try again.")
+        return f"Claude API error {e.status_code}: {msg}"
+    if isinstance(e, anthropic.APIConnectionError):
+        return "Could not reach the Claude API. Check the internet connection."
+    if isinstance(e, TypeError) and "auth" in str(e).lower():
+        return NO_CLAUDE_KEY_TEXT
+    return f"{type(e).__name__}: {e}"
 
 
 def _field_of(t: dict) -> str:

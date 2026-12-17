@@ -165,6 +165,62 @@ Many inputs are assumptions (Epsilon, EpsilonNet, ThetaAbroad, KU, Beta) or unce
 
 The same functions can be used from Python: `from egypt_sim.sensitivity import monte_carlo, tornado, DEFAULT_PARAMS`.
 
+## Running it online (Streamlit Community Cloud)
+
+The app runs on share.streamlit.io from your GitHub repository (main file `app.py`). Everything works online except the local engine Ollama: Ollama only exists on your PC, so online the AI uses the **Claude API**. When Ollama does not answer, the *Engine* switch starts on "Claude API" by itself.
+
+**Add the Claude key as a secret (never in GitHub):**
+
+1. Get an API key: sign in at console.anthropic.com (a Claude Console account, separate from claude.ai) → *Settings → Billing*: add some credit (a few US$ is enough to start) → *API keys → Create key*. Copy it (it starts with `sk-ant-api03-`). A key with 0 credit fails with a "credit balance" message.
+2. On share.streamlit.io, open your app's menu **⋮ → Settings → Secrets** (or, in the running app, **Manage app → ⋮ → Settings → Secrets**).
+3. Paste this line, with your key between the quotes, and press **Save**:
+
+   ```toml
+   ANTHROPIC_API_KEY = "sk-ant-api03-..."
+   ```
+
+4. The app restarts in about a minute. In *Data agent → ⚙ Options* you should see "✓ Claude API key found".
+
+The key is stored by Streamlit, not in the repository. `.gitignore` excludes `.streamlit/secrets.toml`, and `.streamlit/secrets.toml.example` shows the format. To use the same secrets file on your PC, copy it to `.streamlit/secrets.toml` and put your key there (an environment variable `ANTHROPIC_API_KEY` or `ant auth login` also work).
+
+**Cost.** AI recognition is one short call per scan. Choose `claude-haiku-5-5` in *⚙ Options → Claude model* for the lowest cost, `claude-sonnet-5-5` for a middle option; `claude-opus-5-5` is the most accurate. Anyone who opens a public app can use your key and credit, so keep the app private (Settings → Sharing) or set a monthly spend limit in the Console.
+
+### Using Ollama online (free): a tunnel to your PC
+
+Streamlit Cloud cannot run Ollama, but it can use the Ollama of **your PC** through a tunnel. The model then runs on your computer: free, but it works only while the PC is on, Ollama is open and the tunnel window is running. The labels of the scanned files travel from Streamlit Cloud to your PC through the tunnel (HTTPS).
+
+Steps with ngrok (free account; your address stays the same every time; protected by a secret token). In PowerShell on the PC:
+
+1. Make sure Ollama works locally: `ollama run qwen3.5:9b "hola"`.
+2. Create a free account at ngrok.com, then install and connect ngrok (once):
+   ```
+   winget install ngrok.ngrok
+   ngrok config add-authtoken <the authtoken shown in the ngrok dashboard>
+   ```
+   In the ngrok dashboard, *Domains* shows your free address, e.g. `your-name.ngrok-free.dev`.
+3. Make a secret token (once) and keep it:
+   ```
+   [guid]::NewGuid().ToString("N") + [guid]::NewGuid().ToString("N")
+   ```
+4. Open `tunnel\ollama_ngrok.yaml`, replace `PUT_YOUR_TOKEN_HERE` with the token, save.
+5. Start the tunnel (leave this window open while you use the app):
+   ```
+   cd C:\Users\jerne\Models\python_simulator\tunnel
+   ngrok http 11434 --host-header=localhost:11434 --traffic-policy-file ollama_ngrok.yaml
+   ```
+6. In share.streamlit.io → your app → **Settings → Secrets** add (simple lines first, the `[OLLAMA_HEADERS]` block at the end):
+   ```toml
+   OLLAMA_URL = "https://your-name.ngrok-free.dev"
+
+   [OLLAMA_HEADERS]
+   Authorization = "Bearer <your token>"
+   ```
+7. After the restart, *Data agent → ⚙ Options* starts on "Ollama"; press **🔌 Test Ollama**.
+
+Notes: without the token, anybody who finds the address could use your PC's Ollama (Ollama has no password of its own); never put the token in GitHub. `OLLAMA_ORIGINS` and `OLLAMA_HOST` do not need to change (the tunnel talks to Ollama as `localhost`). If the PC is off, the app says so and you can switch to Claude or turn the AI off. Alternative without an account: `cloudflared tunnel --url http://localhost:11434 --http-host-header localhost:11434` gives a `https://….trycloudflare.com` address, but it changes every time and has no password, so use it only for short tests. `https://user:password@host` addresses (ngrok basic auth) are also accepted in `OLLAMA_URL`.
+
+**Without a key** the app still works: leave the 🧠 AI switch off and the keyword scan fills the parameters it recognises.
+
 ## Data agent tab (fill the input data from source files)
 
 Loads your source files, finds in them the data the model needs, inserts it, and tells you what is still missing.

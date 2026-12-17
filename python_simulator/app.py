@@ -377,16 +377,25 @@ with tabs["🤖 Data agent"]:
                                        "AI matches whose reason does not quote the label. They are always shown; by "
                                        "default they are not written into the input data.")
             st.markdown("**AI engine**")
+            claude_key_found = bool(ai.claude_key(st.secrets))
+            ollama_url = ai.configure_ollama(st.secrets)     # OLLAMA_URL in Secrets = tunnel to your PC
+            if "ai_engine_default" not in st.session_state:
+                # Ollama if it answers (on your PC, or through the tunnel in OLLAMA_URL); otherwise Claude
+                st.session_state["ai_engine_default"] = 0 if ai.ollama_available(ollama_url) else 1
             provider = st.radio("Engine", ["Ollama (free, local)", "Claude API (paid)"], horizontal=True,
+                                index=st.session_state["ai_engine_default"],
                                 label_visibility="collapsed",
                                 help="Ollama runs an open model on this PC: free, data stay here, less accurate. "
                                      "Claude: most accurate, needs an API key with credit.")
             local = provider.startswith("Ollama")
-            a_url = ai.OLLAMA_URL
+            a_url = ollama_url
             if local:
                 a_model = st.selectbox("Local model", ai.OLLAMA_MODELS, index=0, accept_new_options=True,
                                        help="Download it first in a terminal: ollama pull qwen3.5:9b.")
-                a_url = st.text_input("Ollama address", ai.OLLAMA_URL)
+                shown_url = st.text_input("Ollama address", ai.public_url(ollama_url),
+                                      help="http://localhost:11434 on your PC. Online: the tunnel address to your PC "
+                                           "(set OLLAMA_URL in the app's Settings → Secrets so you don't retype it).")
+                a_url = ollama_url if shown_url == ai.public_url(ollama_url) else shown_url
                 a_effort = "high"
                 if st.button("🔌 Test Ollama"):
                     import urllib.error
@@ -400,10 +409,17 @@ with tabs["🤖 Data agent"]:
                 a_model = st.selectbox("Claude model", ai.MODELS, index=0)
                 a_effort = st.selectbox("Effort (deep search)", ["low", "medium", "high", "xhigh"], index=2)
             import os
-            key_env = bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
+            key_env = claude_key_found or bool(os.environ.get("ANTHROPIC_AUTH_TOKEN"))
             a_key = "" if (key_env or local) else st.text_input(
                 "Anthropic API key", type="password",
-                help="Not needed if ANTHROPIC_API_KEY is set or you ran `ant auth login`. The key stays in this session only.")
+                help="Not needed if ANTHROPIC_API_KEY is in the app's Secrets (Streamlit Cloud) or in the environment, "
+                     "or you ran `ant auth login`. A pasted key stays in this session only.")
+            if not local:
+                if key_env:
+                    st.caption("✓ Claude API key found (Secrets or environment).")
+                elif not ai.claude_credentials_available(a_key):
+                    st.caption("No Claude API key yet: add ANTHROPIC_API_KEY in Settings → Secrets (online) "
+                               "or paste one above.")
         st.caption(f"Without AI the scan takes seconds. It uses the {len(mem['confirmed'])} mappings you confirmed "
                    f"and avoids the {len(mem['rejected'])} you marked wrong.")
     auto_new = [n_ for n_ in st.session_state.pop("auto_scan", []) if n_ in srcs]
@@ -428,6 +444,8 @@ with tabs["🤖 Data agent"]:
                 try:
                     client = None
                     if not local:
+                        if not ai.claude_credentials_available(a_key):
+                            raise ValueError(ai.NO_CLAUDE_KEY_TEXT)
                         import anthropic
                         client = anthropic.Anthropic(api_key=a_key) if a_key else anthropic.Anthropic()
                     profs_ = [pr_ for s_ in src_list for pr_ in sc.profiles_from_source(s_)]
@@ -435,8 +453,12 @@ with tabs["🤖 Data agent"]:
                                                      engine="ollama" if local else "claude", model=a_model,
                                                      url=a_url, client=client, memory=mem)
                 except Exception as e:  # noqa: BLE001
-                    why = ai.ollama_error_text(e, a_url, a_model) if local and not isinstance(e, ValueError) else \
-                        f"{type(e).__name__}: {e}"
+                    if local and not isinstance(e, ValueError):
+                        why = ai.ollama_error_text(e, a_url, a_model)
+                    elif isinstance(e, ValueError):
+                        why = str(e)
+                    else:
+                        why = ai.claude_error_text(e)
                     ai_log = f"AI recognition failed, keyword matches only. {why}"
         with st.spinner("Scanning…"):
             do_scan(src_list, ai_map, ai_log, ins_mode.startswith("Fill"), ins_low)
@@ -701,7 +723,9 @@ with tabs["🤖 Data agent"]:
                 except Exception as e:  # noqa: BLE001
                     status.update(label="Error", state="error")
                     st.error(f"The agent stopped: {e}")
-        if run_btn and not local:
+        if run_btn and not local and not ai.claude_credentials_available(a_key):
+            st.error(ai.NO_CLAUDE_KEY_TEXT)
+        elif run_btn and not local:
             import anthropic
             client = anthropic.Anthropic(api_key=a_key) if a_key else anthropic.Anthropic()
             with st.status("The agent is working…", expanded=True) as status:
@@ -711,15 +735,15 @@ with tabs["🤖 Data agent"]:
                                           on_event=lambda m: st.write(m))
                     st.session_state["agent_result"] = {"res": result, "model": a_model}
                     status.update(label=f"Done: {len(result.proposals)} values proposed", state="complete", expanded=False)
-                except anthropic.AuthenticationError:
+                except anthropic.AuthenticationError as e:
                     status.update(label="No valid API key", state="error")
-                    st.error("Claude could not authenticate. Set ANTHROPIC_API_KEY, run `ant auth login`, or paste a key above.")
+                    st.error(ai.claude_error_text(e))
                 except anthropic.RateLimitError:
                     status.update(label="Rate limited", state="error")
                     st.error("Rate limit reached after retries. Wait a minute and try again.")
                 except anthropic.APIStatusError as e:
                     status.update(label="API error", state="error")
-                    st.error(f"API error {e.status_code}: {e.message}")
+                    st.error(ai.claude_error_text(e))
                 except anthropic.APIConnectionError:
                     status.update(label="No connection", state="error")
                     st.error("Could not reach the Claude API. Check the internet connection.")
