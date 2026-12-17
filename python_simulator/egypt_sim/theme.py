@@ -61,7 +61,7 @@ html, body, [class*="css"] {{ font-family: {FONT}; }}
 .hero {{ background: linear-gradient(120deg, {NAVY} 0%, #1b4f86 100%); color: #fff; border-radius: 14px;
         padding: 20px 26px 18px; margin-bottom: 14px; }}
 .hero h1 {{ color: #fff; font-size: 1.65rem; margin: 0 0 2px 0; padding: 0; font-weight: 700; }}
-.hero p {{ color: #d4e2f2; margin: 0 0 10px 0; font-size: .95rem; }}
+.hero p {{ color: #d4e2f2; margin: 4px 0 10px 0; font-size: .95rem; line-height: 1.45; max-width: 980px; }}
 .chip {{ display: inline-block; background: rgba(255,255,255,.14); color: #fff; border-radius: 999px;
         padding: 2px 11px; margin: 2px 6px 2px 0; font-size: .8rem; }}
 .chip b {{ font-weight: 650; }}
@@ -108,8 +108,18 @@ html, body, [class*="css"] {{ font-family: {FONT}; }}
 .sec-sub {{ color: {INK_2}; font-size: .88rem; margin-bottom: 6px; }}
 .howto {{ color: {INK_2}; font-size: .83rem; margin: -6px 0 16px; padding-left: 2px; }}
 /* tabs */
-.stTabs [data-baseweb="tab-list"] {{ gap: 2px; border-bottom: 1px solid #e3e7ee; }}
-.stTabs [data-baseweb="tab"] {{ padding: 8px 14px; font-weight: 600; }}
+/* tabs: a bar of larger buttons, the active one filled (role selectors work on old and new Streamlit) */
+.stTabs [role="tablist"] {{ gap: 4px; flex-wrap: wrap; overflow: visible !important; background: #f3f6fa; border: 1px solid #e3e7ee;
+        border-radius: 12px; padding: 6px; margin-bottom: 10px; }}
+.stTabs [role="tab"] {{ height: auto !important; padding: 8px 15px !important; border-radius: 9px;
+        background: transparent; color: #3b4250 !important; transition: background .15s, color .15s; }}
+.stTabs [role="tab"] p {{ font-size: 1.02rem !important; font-weight: 600; color: inherit; }}
+.stTabs [role="tab"]:hover {{ background: #e4ecf7; color: {NAVY} !important; }}
+.stTabs [role="tab"][aria-selected="true"] {{ background: {NAVY} !important; color: #fff !important;
+        box-shadow: 0 1px 3px rgba(14,42,71,.25); }}
+.stTabs [role="tab"][aria-selected="true"] p {{ color: #fff !important; }}
+.stTabs .react-aria-SelectionIndicator, .stTabs [data-baseweb="tab-highlight"],
+.stTabs [data-baseweb="tab-border"] {{ display: none !important; }}
 section[data-testid="stSidebar"] h2, section[data-testid="stSidebar"] h3 {{ font-size: .95rem; margin-top: .6rem; }}
 /* data agent */
 .agent-hero {{ background: linear-gradient(120deg, #3b2a8f 0%, #1b4f86 60%, #00795f 100%); color: #fff;
