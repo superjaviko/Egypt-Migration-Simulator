@@ -240,7 +240,7 @@ if _footer:
     st.markdown(_footer, unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- AI data agent (rendered before Input data: it can change the tables)
-@st.cache_data(show_spinner=False, max_entries=50)
+@st.cache_resource(show_spinner=False, max_entries=10)   # resource: no extra copy of big tables in memory
 def load_source_cached(name: str, data: bytes) -> ai.Source:
     return ai.load_source(name, data)
 
@@ -250,7 +250,7 @@ def _source_row(s: ai.Source) -> dict:
         size = "; ".join(f"{sh}: {len(df):,} × {len(df.columns)}" for sh, df in s.frames.items())
     else:
         size = f"{len(s.pages)} pages"
-    return {"file": s.name, "type": s.kind, "content (rows × columns)": size}
+    return {"file": s.name, "type": s.kind, "content (rows × columns)": size, "note": s.note}
 
 
 with tabs["🤖 Data agent"]:
@@ -304,7 +304,10 @@ with tabs["🤖 Data agent"]:
         st.markdown("#### 1 · Drop your files")
         av = st.session_state.setdefault("agent_up_v", 0)
         ups = st.file_uploader("Drop files here", accept_multiple_files=True, key=f"agent_up_{av}",
-                               type=[e.lstrip(".") for e in ai.SUPPORTED], label_visibility="collapsed")
+                               type=[e.lstrip(".") for e in ai.SUPPORTED], label_visibility="collapsed",
+                               help="Online app: up to 200 MB per file. Very big tables (e.g. survey microdata .dta) "
+                                    "are read only in part (geography, weights and model-related columns) so the "
+                                    "app does not run out of memory.")
         errs = []
         new_files = []
         for f in ups or []:                     # files are read and checked as soon as they are dropped
@@ -332,6 +335,9 @@ with tabs["🤖 Data agent"]:
                 rows_.append(r_)
             st.dataframe(pd.DataFrame(rows_), hide_index=True, width="stretch",
                          column_order=["relevant?", "file", "inputs found", "type", "content (rows × columns)"])
+            for s_ in srcs.values():
+                if s_.note:
+                    st.info(f"**{s_.name}**: {s_.note}")
             if st.button("Remove all files"):
                 srcs.clear()
                 st.session_state["agent_load_errors"] = []
