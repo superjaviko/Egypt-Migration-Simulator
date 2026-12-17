@@ -221,6 +221,11 @@ if _logo_strip:
     st.markdown(_logo_strip, unsafe_allow_html=True)
 
 hero = st.empty()
+HERO_DESC = ("A system dynamics model of how people move in Egypt: between rural and urban areas of five zones and "
+             "abroad, from 2023 onward. Built on ELMPS 2023 and CAPMAS data, it compares push-pull scenarios "
+             "(S1 Continuity, S2 Rural Resilience, S3 Problematic) and shows what drives migration and how uncertain "
+             "the results are.")
+HERO_TOP = f'<div class="hero"><h1>Egypt Migration Simulator</h1><p>{HERO_DESC}</p>'
 notice = st.empty()
 kpi_box = st.container()
 kpi_slot = kpi_box.empty()
@@ -311,25 +316,8 @@ with tabs["🤖 Data agent"]:
                     errs.append(f"**{f.name}** could not be read: {e}")
         if errs:
             st.session_state["agent_load_errors"] = errs
-        if new_files:
-            st.session_state.setdefault("auto_scan", []).extend(new_files)
-        with st.expander("…or read a whole folder on this computer (large files such as the ELMPS .dta)"):
-            folder = st.text_input("Folder", placeholder=r"C:\Users\...\CERERE\data", label_visibility="collapsed")
-            if st.button("Read the folder", disabled=not folder.strip()):
-                errs = []
-                p_ = Path(folder.strip().strip('"'))
-                if not p_.is_dir():
-                    errs.append(f"The folder **{p_}** does not exist.")
-                else:
-                    for fp in sorted(p_.iterdir()):
-                        if fp.is_file() and fp.suffix.lower() in ai.SUPPORTED:
-                            try:
-                                srcs[fp.name] = ai.load_source(fp.name, fp.read_bytes())
-                                st.session_state.setdefault("auto_scan", []).append(fp.name)
-                            except Exception as e:  # noqa: BLE001
-                                errs.append(f"**{fp.name}** could not be read: {e}")
-                st.session_state["agent_load_errors"] = errs
-                st.rerun()
+        if new_files:                           # analysed only when "Scan files" is pressed
+            st.session_state.setdefault("pending_scan", []).extend(new_files)
         for e_ in st.session_state.get("agent_load_errors", []):
             st.error(e_)
         if srcs:
@@ -339,7 +327,7 @@ with tabs["🤖 Data agent"]:
                 v_ = verdicts.get(s_.name)
                 r_ = _source_row(s_)
                 r_["relevant?"] = ("✅ yes" if v_["verdict"] == "relevant" else "⚠ weak" if v_["verdict"] == "weak"
-                                   else "❌ no") if v_ else "…"
+                                   else "❌ no") if v_ else "⏳ not scanned yet"
                 r_["inputs found"] = len(v_["found"]) if v_ else None
                 rows_.append(r_)
             st.dataframe(pd.DataFrame(rows_), hide_index=True, width="stretch",
@@ -348,6 +336,7 @@ with tabs["🤖 Data agent"]:
                 srcs.clear()
                 st.session_state["agent_load_errors"] = []
                 st.session_state["file_verdicts"] = {}
+                st.session_state["pending_scan"] = []
                 st.session_state["agent_up_v"] += 1
                 st.rerun()
         else:
@@ -358,7 +347,7 @@ with tabs["🤖 Data agent"]:
             d_ = Path(__file__).resolve().parent / "data"
             for fn in ("parametros_zonas_anylogic.xlsx", "escenarios_push_pull.xlsx"):
                 srcs[fn] = load_source_cached(fn, (d_ / fn).read_bytes())
-                st.session_state.setdefault("auto_scan", []).append(fn)
+                st.session_state.setdefault("pending_scan", []).append(fn)
             st.rerun()
 
     # ---- 2. scan
@@ -422,7 +411,12 @@ with tabs["🤖 Data agent"]:
                                "or paste one above.")
         st.caption(f"Without AI the scan takes seconds. It uses the {len(mem['confirmed'])} mappings you confirmed "
                    f"and avoids the {len(mem['rejected'])} you marked wrong.")
-    auto_new = [n_ for n_ in st.session_state.pop("auto_scan", []) if n_ in srcs]
+    pending_new = [n_ for n_ in st.session_state.get("pending_scan", []) if n_ in srcs]
+    if pending_new and not scan_clicked:
+        st.info(f"📥 {len(dict.fromkeys(pending_new))} new file(s) ready. Press **🔎 Scan files** to analyse them.")
+    auto_new = pending_new if scan_clicked else []
+    if scan_clicked:
+        st.session_state["pending_scan"] = []
     if auto_new:
         # 1) verdict for each new file, on its own
         with st.spinner("Checking the new files…"):
@@ -434,7 +428,6 @@ with tabs["🤖 Data agent"]:
                     verd[n_] = {"verdict": "not relevant", "reason": f"The file could not be analysed: {e}",
                                 "found": [], "rejected": [], "topics": []}
         st.session_state["last_new_files"] = list(dict.fromkeys(auto_new))
-        scan_clicked = True        # 2) scan everything again and report what changed
     if scan_clicked:
         src_list = list(srcs.values())
         before_tables = {k: v.copy() for k, v in st.session_state["tables"].items()}
@@ -869,7 +862,7 @@ if (auto or run_clicked or "snap" not in st.session_state) and not fatal:
     st.session_state["snap"] = snap_now
     st.session_state["snap_tables"] = {k: df.copy() for k, df in edited.items()}
 if "snap" not in st.session_state:  # no complete data yet: nothing to simulate
-    hero.markdown('<div class="hero"><h1>Egypt Migration Simulator</h1>'
+    hero.markdown(HERO_TOP +
                   '<span class="chip">no data loaded yet</span></div>', unsafe_allow_html=True)
     with kpi_slot.container():
         kpi_cards([(lbl, "—", "", "load data to run") for lbl in
@@ -916,7 +909,7 @@ if sset["anylogic_urban_birth_bug"]:
 if compare_on:
     chips.append("charts: S1 · S2 · S3")
 hero.markdown(
-    '<div class="hero"><h1>Egypt Migration Simulator</h1>'
+    HERO_TOP
     + "".join(f'<span class="chip">{c}</span>' for c in chips) + "</div>", unsafe_allow_html=True)
 
 def cards_at(res_: dict, i: int | None = None) -> list:
