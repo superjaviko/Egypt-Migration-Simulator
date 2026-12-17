@@ -17,7 +17,9 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -226,18 +228,180 @@ class Source:
     note: str = ""
 
 
-def _read_csv(data: bytes) -> pd.DataFrame:
+# ---- memory guard: Streamlit Community Cloud gives an app about 1 GB of RAM in total, and a big
+# microdata file (e.g. the ELMPS .dta: 70,636 people x 4,464 variables, about 2.5 GB once in memory)
+# would crash the whole app ("Oh no. Error running app"). Tables are therefore read with a memory
+# budget: when the whole table would not fit, only the columns that can matter for the model are read.
+# Set the environment variable SIM_MAX_TABLE_MB to raise or lower the budget (e.g. 2000 on a 32 GB PC).
+MAX_TABLE_MB = float(os.environ.get("SIM_MAX_TABLE_MB", "80"))
+MAX_EXCEL_MB = 40          # .xlsx files are unzipped in memory: about 10-30x their size on disk
+
+# Columns always kept (geography, area, time, sex/age, survey weights) and columns whose name or label
+# speaks about something the model uses. Compared with the lower-case name and label.
+_KEEP_COLS = re.compile(
+    r"gov|governorate|province|region|zone|district|markaz|urban|rural|area|locality|\burb|\brur|"
+    r"year|anno|\baño|round|period|sex|gender|\bage\b|^age|weight|expan|wgt|\bwt\b|"
+    r"hh_?size|house|dwell|pop|birth|death|fertil|mortal|migr|move|abroad|emig|return|"
+    r"unemp|employ|labou?r|educ|school|literac|income|wage|poverty|services|water|sanit|electric|"
+    r"crop|land|agri|farm", re.I)
+
+
+def _pick_columns(names: list[str], labels: dict[str, str], bytes_per_col: float, budget_mb: float) -> list[str]:
+    """The columns to read when a table does not fit in the budget: kept/topic columns first, in file order."""
+    max_cols = max(5, int(budget_mb * 1e6 // max(bytes_per_col, 1)))
+    hits = [c for c in names if _KEEP_COLS.search(str(c)) or _KEEP_COLS.search(str(labels.get(c, "")))][:max_cols]
+    if len(hits) < max_cols:                      # room left: the other columns, in file order
+        keep = set(hits) | set([c for c in names if c not in hits][:max_cols - len(hits)])
+        hits = [c for c in names if c in keep]
+    return hits
+
+
+def _sniff_sep(data: bytes, encoding: str) -> str:
+    import csv
+    sample = data[:65536].decode(encoding, "replace")
+    try:
+        return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+    except csv.Error:
+        return ","
+
+
+def _read_csv(data: bytes, budget_mb: float | None = None) -> pd.DataFrame:
+    """CSV/TSV with the fast C parser (the python parser used ~1 GB for an 80 MB file). Big files: only
+    the useful columns (see _pick_columns)."""
+    budget = MAX_TABLE_MB if budget_mb is None else budget_mb
     for enc in ("utf-8-sig", "latin-1"):
         try:
-            return pd.read_csv(io.BytesIO(data), sep=None, engine="python", encoding=enc)
+            sep = _sniff_sep(data, enc)
+            head = pd.read_csv(io.BytesIO(data), sep=sep, encoding=enc, nrows=200)
+            usecols = None
+            est_mb = len(data) / 1e6 * 3             # text -> pandas objects, roughly
+            if est_mb > budget and len(head.columns) > 5:
+                per_col = est_mb * 1e6 / len(head.columns)
+                usecols = _pick_columns(list(head.columns), {}, per_col, budget)
+            with warnings.catch_warnings():       # mixed-type id columns: harmless here
+                warnings.simplefilter("ignore", pd.errors.DtypeWarning)
+                df = pd.read_csv(io.BytesIO(data), sep=sep, encoding=enc, usecols=usecols, low_memory=True)
+            if usecols is not None:
+                df.attrs["note"] = (f"Big file: only {len(usecols)} of {len(head.columns)} columns were read "
+                                    f"(geography, area, year, weights and model topics) to stay within "
+                                    f"{budget:.0f} MB of memory.")
+            return df
         except UnicodeDecodeError:
             continue
-    return pd.read_csv(io.BytesIO(data), encoding="latin-1", on_bad_lines="skip")
+        except pd.errors.ParserError:
+            break
+    return pd.read_csv(io.BytesIO(data), sep=None, engine="python", encoding="latin-1", on_bad_lines="skip")
+
+
+def _stata_reader(data: bytes):
+    """pandas StataReader that does not stop on badly encoded text (the ELMPS .dta has some: pandas 3
+    raises 'utf-8 codec can't decode byte 0xd8'). Bad bytes become '?'."""
+    from pandas.io.stata import StataReader
+
+    class _Tolerant(StataReader):
+        def _decode(self, s: bytes) -> str:
+            s = s.partition(b"\0")[0]
+            try:
+                return s.decode(self._encoding)
+            except UnicodeDecodeError:
+                return s.decode(self._encoding or "utf-8", "replace")
+
+        def _read_strls(self) -> None:
+            enc = self._encoding
+            try:
+                super()._read_strls()
+            except UnicodeDecodeError:          # read them again, replacing bad bytes
+                import codecs
+                name = "sim_utf8_replace"
+                try:
+                    codecs.lookup(name)
+                except LookupError:
+                    u = codecs.lookup("utf-8")
+                    codecs.register(lambda n: codecs.CodecInfo(
+                        u.encode, lambda b, errors="strict": codecs.utf_8_decode(b, "replace", True), name=name)
+                        if n == name else None)
+                self._encoding = name
+                try:
+                    super()._read_strls()
+                finally:
+                    self._encoding = enc
+
+    return _Tolerant(io.BytesIO(data), convert_categoricals=False)
+
+
+def _read_dta(name: str, data: bytes, budget_mb: float | None = None) -> pd.DataFrame:
+    """Stata .dta in chunks, within the memory budget, with value labels applied where they are unique."""
+    budget = MAX_TABLE_MB if budget_mb is None else budget_mb
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with _stata_reader(data) as rd:
+            labels = rd.variable_labels()            # opens the file and reads the header
+            names = list(rd._varlist)
+            nobs = int(rd._nobs)
+            lab_of = dict(zip(names, getattr(rd, "_lbllist", []) or []))   # variable -> value-label set
+            full_mb = nobs * len(names) * 8 / 1e6
+            cols = None
+            if full_mb > budget:
+                cols = _pick_columns(names, labels, nobs * 8, budget)
+            # each chunk holds every column of the file before the selection: keep a chunk under ~40 MB
+            chunk = max(500, int(40e6 // max(1, len(names) * 8)))
+            parts = []
+            while True:
+                try:
+                    part = rd.read(nrows=chunk, columns=cols)
+                except StopIteration:
+                    break
+                if part.empty:
+                    break
+                parts.append(part)
+                if sum(len(p) for p in parts) >= nobs:
+                    break
+            df = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=cols or names)
+            del parts
+            try:
+                vl = rd.value_labels()
+                for c in df.columns:
+                    if lab_of.get(c) not in vl:
+                        continue
+                    m = vl[lab_of[c]]
+                    if len(set(m.values())) == len(m) and df[c].notna().any():
+                        df[c] = df[c].map(lambda v, m=m: m.get(v, v)).astype("category")
+            except Exception:  # noqa: BLE001 - labels are a convenience
+                pass
+    df.attrs["labels"] = {c: labels.get(c, "") for c in df.columns}
+    if cols is not None:
+        df.attrs["note"] = (f"Big Stata file ({nobs:,} rows × {len(names):,} variables, about {full_mb:,.0f} MB in "
+                            f"memory): only {len(cols)} variables were read (geography, area, year, weights and "
+                            f"model topics) to stay within {budget:.0f} MB. Person-level microdata gives few model "
+                            "inputs: the aggregated files in elmps2023/ (e.g. elmps2023_governorates_long.csv) "
+                            "work better.")
+    return df
+
+
+def _read_parquet(data: bytes, budget_mb: float | None = None) -> pd.DataFrame:
+    budget = MAX_TABLE_MB if budget_mb is None else budget_mb
+    cols = None
+    try:
+        import pyarrow.parquet as pq
+        md = pq.ParquetFile(io.BytesIO(data)).metadata
+        names = [md.schema.column(i).name for i in range(md.num_columns)]
+        if md.num_rows * len(names) * 8 / 1e6 > budget:
+            cols = _pick_columns(names, {}, md.num_rows * 8, budget)
+    except Exception:  # noqa: BLE001 - no pyarrow metadata: read all
+        names = []
+    df = pd.read_parquet(io.BytesIO(data), columns=cols)
+    if cols is not None:
+        df.attrs["note"] = (f"Big file: only {len(cols)} of {len(names)} columns were read to stay within "
+                            f"{budget:.0f} MB of memory.")
+    return df
 
 
 def _read_excel_any(name: str, data: bytes) -> dict[str, pd.DataFrame]:
     """Excel files, including the many ".xls" downloads that are really HTML or CSV/TSV text
     (FAOSTAT, World Bank and other portals often do this)."""
+    if len(data) > MAX_EXCEL_MB * 1e6:
+        raise ValueError(f"{name} is {len(data) / 1e6:.0f} MB: Excel files this big do not fit in the memory of the "
+                         "online app. Save the sheet you need as CSV, or keep only the needed sheets/columns.")
     head = data[:2048].lstrip().lower()
     if data[:4] == b"PK\x03\x04":                      # real .xlsx / .xlsm (zip)
         sheets = pd.read_excel(io.BytesIO(data), sheet_name=None, engine="openpyxl")
@@ -265,18 +429,12 @@ def _read_excel_any(name: str, data: bytes) -> dict[str, pd.DataFrame]:
 def load_source(name: str, data: bytes) -> Source:
     """Reads one file (bytes) into a Source. Unknown formats are read as text."""
     ext = Path(name).suffix.lower()
-    if ext in (".csv", ".tsv"):
-        return Source(name, "table", {"data": _read_csv(data)})
+    if ext in (".csv", ".tsv", ".parquet", ".dta"):
+        df = (_read_csv(data) if ext in (".csv", ".tsv") else _read_parquet(data) if ext == ".parquet"
+              else _read_dta(name, data))
+        return Source(name, "table", {"data": df}, note=df.attrs.get("note", ""))
     if ext in (".xlsx", ".xlsm", ".xls"):
         return Source(name, "table", _read_excel_any(name, data))
-    if ext == ".parquet":
-        return Source(name, "table", {"data": pd.read_parquet(io.BytesIO(data))})
-    if ext == ".dta":
-        try:
-            df = pd.read_stata(io.BytesIO(data), convert_categoricals=True)
-        except ValueError:  # labels that are not unique
-            df = pd.read_stata(io.BytesIO(data), convert_categoricals=False)
-        return Source(name, "table", {"data": df})
     if ext == ".json":
         try:
             obj = json.loads(data.decode("utf-8", "replace"))
