@@ -249,6 +249,8 @@ ELMPS   ──┘                                            missing → which f
 
 Every file you drop (or read from a folder) is checked at once on its own: the file list shows **✅ yes / ⚠ weak / ❌ no**, and the **📋 Agent report** says why (which inputs it contains, or what it contains instead and why possible matches were rejected). Then all files are scanned again and the report lists every input cell that was filled for the first time or changed (before → after, and from which file), and how many inputs are still missing.
 
+For each new file the report also shows **📄 What is in this file**, a summary in plain language (`egypt_sim/summary.py`): what the file is (format, size, what one row is, which survey), what it talks about (topics found in the column names, variable labels and indicator names, with an example), where and when (governorates/zones, urban/rural split, years), whether it is **useful for the simulation** (✔ inputs found, ✖ inputs its topics relate to but that cannot be taken from it, and why, ○ topics the model does not use) and **what to do**. It is written by fixed rules, without AI, in milliseconds. When *recognise parameters by meaning (AI)* is on, the same AI engine (Claude or Ollama) rewrites it from the same facts: only names, labels and counts are sent, never the data rows.
+
 ### The agent learns from you
 
 In **3 · Review** every row has a **your check** column: choose **✓ correct** or **✗ wrong** and press **🎓 Teach the agent**. The decision is saved in `data/agent_memory.json` (created on first use, plain JSON):
