@@ -226,6 +226,7 @@ class Source:
     pages: list[str] = field(default_factory=list)   # PDF or text pages
     pdf_bytes: bytes | None = None
     note: str = ""
+    info: dict = field(default_factory=dict)        # facts on the whole file (rows, variables, labels), for summaries
 
 
 # ---- memory guard: Streamlit Community Cloud gives an app about 1 GB of RAM in total, and a big
@@ -281,6 +282,8 @@ def _read_csv(data: bytes, budget_mb: float | None = None) -> pd.DataFrame:
             with warnings.catch_warnings():       # mixed-type id columns: harmless here
                 warnings.simplefilter("ignore", pd.errors.DtypeWarning)
                 df = pd.read_csv(io.BytesIO(data), sep=sep, encoding=enc, usecols=usecols, low_memory=True)
+            df.attrs["file_info"] = {"format": "CSV text", "rows": len(df), "columns": len(head.columns),
+                                     "labels": {str(c): "" for c in head.columns}}
             if usecols is not None:
                 df.attrs["note"] = (f"Big file: only {len(usecols)} of {len(head.columns)} columns were read "
                                     f"(geography, area, year, weights and model topics) to stay within "
@@ -369,6 +372,9 @@ def _read_dta(name: str, data: bytes, budget_mb: float | None = None) -> pd.Data
             except Exception:  # noqa: BLE001 - labels are a convenience
                 pass
     df.attrs["labels"] = {c: labels.get(c, "") for c in df.columns}
+    # facts on the whole file (also the variables not read), used by the plain-language summary
+    df.attrs["file_info"] = {"format": "Stata (.dta)", "rows": nobs, "columns": len(names),
+                             "labels": {n: labels.get(n, "") for n in names}}
     if cols is not None:
         df.attrs["note"] = (f"Big Stata file ({nobs:,} rows × {len(names):,} variables, about {full_mb:,.0f} MB in "
                             f"memory): only {len(cols)} variables were read (geography, area, year, weights and "
@@ -390,6 +396,9 @@ def _read_parquet(data: bytes, budget_mb: float | None = None) -> pd.DataFrame:
     except Exception:  # noqa: BLE001 - no pyarrow metadata: read all
         names = []
     df = pd.read_parquet(io.BytesIO(data), columns=cols)
+    if names:
+        df.attrs["file_info"] = {"format": "Parquet", "rows": len(df), "columns": len(names),
+                                 "labels": {str(n): "" for n in names}}
     if cols is not None:
         df.attrs["note"] = (f"Big file: only {len(cols)} of {len(names)} columns were read to stay within "
                             f"{budget:.0f} MB of memory.")
@@ -432,7 +441,8 @@ def load_source(name: str, data: bytes) -> Source:
     if ext in (".csv", ".tsv", ".parquet", ".dta"):
         df = (_read_csv(data) if ext in (".csv", ".tsv") else _read_parquet(data) if ext == ".parquet"
               else _read_dta(name, data))
-        return Source(name, "table", {"data": df}, note=df.attrs.get("note", ""))
+        info = df.attrs.pop("file_info", {})          # popped: pandas copies attrs on every operation
+        return Source(name, "table", {"data": df}, note=df.attrs.get("note", ""), info=info)
     if ext in (".xlsx", ".xlsm", ".xls"):
         return Source(name, "table", _read_excel_any(name, data))
     if ext == ".json":
