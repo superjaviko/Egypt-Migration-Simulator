@@ -23,6 +23,7 @@ from egypt_sim import (SCENARIOS, ZONE_LABELS, ZONES, Settings, build_data, chec
 from egypt_sim import agent as ai
 from egypt_sim import scanner as sc
 from egypt_sim import learning
+from egypt_sim import summary as smry
 from egypt_sim import branding
 from egypt_sim.data import EMPTY_PREFIX
 from egypt_sim.insights import (UPPER, Insight, fmt_people, headline, population_balance, push_drivers, run_insights,
@@ -433,6 +434,11 @@ with tabs["🤖 Data agent"]:
                 except Exception as e:  # noqa: BLE001
                     verd[n_] = {"verdict": "not relevant", "reason": f"The file could not be analysed: {e}",
                                 "found": [], "rejected": [], "topics": []}
+                try:                              # plain-language summary, by fixed rules (no AI)
+                    verd[n_]["facts"] = smry.facts(srcs[n_], verd[n_])
+                    verd[n_]["summary"] = smry.rule_summary(verd[n_]["facts"])
+                except Exception:  # noqa: BLE001 - the summary must never stop the scan
+                    verd[n_]["summary"] = ""
         st.session_state["last_new_files"] = list(dict.fromkeys(auto_new))
     if scan_clicked:
         src_list = list(srcs.values())
@@ -451,6 +457,17 @@ with tabs["🤖 Data agent"]:
                     ai_map, ai_log = sc.ai_recognise(profs_, [p_.field for p_ in sc.PATTERNS],
                                                      engine="ollama" if local else "claude", model=a_model,
                                                      url=a_url, client=client, memory=mem)
+                    # the AI also rewrites the summary of each new file (names, labels and statistics only)
+                    for n_ in st.session_state.get("last_new_files", []):
+                        v_ = st.session_state["file_verdicts"].get(n_)
+                        if not v_ or not v_.get("facts"):
+                            continue
+                        try:
+                            v_["summary_ai"] = smry.ai_summary(srcs[n_], v_["facts"],
+                                                               engine="ollama" if local else "claude",
+                                                               model=a_model, url=a_url, client=client)
+                        except Exception:  # noqa: BLE001 - keep the rule-based summary
+                            v_["summary_ai"] = ""
                 except Exception as e:  # noqa: BLE001
                     if local and not isinstance(e, ValueError):
                         why = ai.ollama_error_text(e, a_url, a_model)
@@ -476,14 +493,22 @@ with tabs["🤖 Data agent"]:
                 v_ = verd.get(n_)
                 if not v_:
                     continue
-                head = {"relevant": "✅ **{}** has relevant data", "weak": "⚠ **{}** has only weak data",
-                        "not relevant": "❌ **{}** has no data the model needs"}[v_["verdict"]].format(n_)
+                head = {"relevant": "✅ **{}** has data for the simulation",
+                        "weak": "⚠ **{}** has only rough data for the simulation",
+                        "not relevant": "❌ **{}** has no data the simulation can use"}[v_["verdict"]].format(n_)
                 box = st.success if v_["verdict"] == "relevant" else st.warning if v_["verdict"] == "weak" else st.error
-                lines = [head + ". " + v_["reason"]]
+                box(head)
+                text_ = v_.get("summary_ai") or v_.get("summary")
+                if text_:
+                    with st.container(border=True):
+                        st.markdown(("##### 📄 What is in this file" +
+                                     (" · *written by the AI*" if v_.get("summary_ai") else "")) + "\n\n" + text_)
+                lines = [v_["reason"]]
                 if v_["found"]:
                     lines.append("Inputs in this file: " + ", ".join(
                         f"**{f_.split(':')[1]}**" + (" (low)" if c_ == "low" else "") for f_, _, c_, _ in v_["found"]))
-                box("  \n".join(lines))
+                with st.expander("Technical details of the check"):
+                    st.markdown("  \n".join(lines))
                 if v_["rejected"]:
                     with st.expander(f"Why {len(v_['rejected'])} possible matches in {n_} were not used"):
                         for t_ in v_["rejected"]:
